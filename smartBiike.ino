@@ -1,6 +1,32 @@
-    struct KnobDebouncer;
-    struct TxSnapshot;
+#include <stdint.h>
 
+// Snapshot unificado para CPS/FTMS
+struct TxSnapshot {
+  float    wheelRpm = 0.0f;
+  float    crankRpm = 0.0f;
+  float    kmh = 0.0f;
+  uint16_t speed_0p01 = 0;
+  uint16_t cadence_0p5 = 0;
+  int16_t  resistance_x10 = 0;
+  uint8_t  resistanceLevel = 0;
+  int16_t  powerW = 0;
+};
+
+// Snapshot agrupando leitura dos sensores de roda/pedivela.
+struct MotionSample {
+  float wheelRpm = 0.0f;
+  float crankRpm = 0.0f;
+  bool  wheelMoving = false;
+  bool  crankMoving = false;
+  uint32_t wheelRevs = 0;
+  uint16_t wheelEventTime = 0;
+  uint32_t crankRevs = 0;
+  uint16_t crankEventTime = 0;
+  uint32_t wheelLastMs = 0;
+  uint32_t crankLastMs = 0;
+};
+
+struct KnobDebouncer;
     #include <Arduino.h>
     #include <string>
 #include <algorithm>
@@ -65,11 +91,11 @@ static BLEUUID RES_SERVICE_UUID("12345678-1234-1234-1234-1234567890ab");
 static BLEUUID RES_LEVEL_UUID ("12345678-1234-1234-1234-1234567890ac"); // notify current level
 static BLEUUID RES_TGT_UUID   ("12345678-1234-1234-1234-1234567890ad"); // write target level (0..100)
 
-// SmartSpin2k custom (inclinação/multiplicador)
+// SmartSpin2k custom (inclinaÃ§Ã£o/multiplicador)
 static BLEUUID SS2K_SERVICE_UUID("77776277-7877-7774-4466-896665500000");
 static BLEUUID SS2K_CHAR_UUID   ("77776277-7877-7774-4466-896665500001");
 
-// CCCD gates (só notifica se o client habilitou)
+// CCCD gates (sÃ³ notifica se o client habilitou)
 static volatile bool g_cccdFtms2AD2 = false;
 static volatile bool g_cccdFtms2ADA = false;
 static volatile bool g_cccdCps2A63  = false;
@@ -130,17 +156,9 @@ static inline void logPrefix(const char* tag) {
   Serial.print(tag); Serial.print(" ");
 }
 
-// Snapshot unificado para CPS/FTMS
-struct TxSnapshot {
-  float wheelRpm = 0.0f;
-  float crankRpm = 0.0f;
-  float kmh = 0.0f;
-  uint16_t speed_0p01 = 0;
-  uint16_t cadence_0p5 = 0;
-  int16_t resistance_x10 = 0;
-  uint8_t resistanceLevel = 0;
-  int16_t powerW = 0;
-};
+// Forward decls (definidos apÃ³s estado global do knob)
+static void applyInclineTargetToStepper();
+static void setTargetIncline(int16_t incline_x10);
 
     static void dumpHexBuf2(const uint8_t* data, size_t len) {
       Serial.print("len="); Serial.print(len); Serial.print(" :");
@@ -152,7 +170,7 @@ struct TxSnapshot {
       Serial.println();
     }
 
-    // Map de grade (% subida) para nÃ­vel 0..100 usado em simulaÃ§Ã£o/inclinaÃ§Ã£o
+    // Map de grade (% subida) para nÃƒÂ­vel 0..100 usado em simulaÃƒÂ§ÃƒÂ£o/inclinaÃƒÂ§ÃƒÂ£o
 static inline uint8_t levelFromGrade(float gradePercent) {
   int level = 0;
   if (gradePercent <= -5.0f) {
@@ -165,27 +183,7 @@ static inline uint8_t levelFromGrade(float gradePercent) {
   return (uint8_t)clampi(level, 0, 100);
 }
 
-// Converte inclinação alvo e multiplicador em ticks relativos.
-static void applyInclineTargetToStepper() {
-  const float inclinePct = (float)g_targetIncline_x10 / 10.0f;
-  const float mult = (float)g_inclineMultiplier_x10 / 10.0f;
-  float steps = inclinePct * mult;
-  // 0% = meio do range; +inclinação => mais pesado (menos ticks)
-  int32_t rel = (int32_t)lroundf(((float)g_knobTicksMax / 2.0f) - steps);
-  rel = clampi((int)rel, 0, (int)g_knobTicksMax);
-  if (g_calibrated) {
-    g_stepper.requestTargetTicks(rel);
-  }
-}
-
-static void setTargetIncline(int16_t incline_x10) {
-  // Limita à faixa típica -20.0% .. 20.0%
-  if (incline_x10 < -200) incline_x10 = -200;
-  if (incline_x10 >  200) incline_x10 =  200;
-  g_targetIncline_x10 = incline_x10;
-  applyInclineTargetToStepper();
-}
-
+// Converte inclinaÃ§Ã£o alvo e multiplicador em ticks relativos.
     class CccdLoggerCallbacks : public BLEDescriptorCallbacks {
     public:
       const char* label;
@@ -258,8 +256,8 @@ static int  g_ergTargetWatts = 0;
 static float g_ergIntegral = 0; // Usar float para o integral
 static uint32_t g_lastFtmsNotifyMs = 0;
 static uint32_t g_lastErgUpdateMs = 0;
-static int16_t g_targetIncline_x10 = 0;      // décimos de %
-static int16_t g_inclineMultiplier_x10 = 30; // 3.0 padrão
+static int16_t g_targetIncline_x10 = 0;      // dÃ©cimos de %
+static int16_t g_inclineMultiplier_x10 = 30; // 3.0 padrÃ£o
 
     // ======================================================
     // ESTADO: KNOB
@@ -275,7 +273,7 @@ static int16_t g_inclineMultiplier_x10 = 30; // 3.0 padrão
     static uint32_t g_dbgReset  = 0;
     static uint32_t g_dbgTout   = 0;
 
-    // Calibração do Knob (absoluto)
+    // CalibraÃ§Ã£o do Knob (absoluto)
     static int32_t g_knobCalMin = 0;
     static int32_t g_knobCalMax = cfg::KNOB_TICKS_DEFAULT_MAX;
 
@@ -355,7 +353,7 @@ static bool g_potControlActive = false;
     struct StepperCtrl {
       bool enabled = cfg::ENABLE_STEPPER;
 
-      int32_t posTicks = 0;         // posição estimada em ticks
+      int32_t posTicks = 0;         // posiÃ§Ã£o estimada em ticks
       int32_t targetTicks = 0;
 
       bool moving = false;
@@ -384,7 +382,7 @@ static bool g_potControlActive = false;
         // WAKE HIGH (SLP/RST)
         setWake(true);
 
-        // desabilita driver por padrão (EN ativo em LOW)
+        // desabilita driver por padrÃ£o (EN ativo em LOW)
         setEnable(false);
         holdDisableAtMs = 0;
 
@@ -434,12 +432,12 @@ static bool g_potControlActive = false;
 
         if (g_calState != CalState::Idle && (t > 90000 || t < -90000)) {
             dirPositive = (t > 0);
-            stepsRemaining = 999999; // Um número bem grande para "infinito"
-            // Adicionar limite de segurança para calibração, para não andar "infinito"
+            stepsRemaining = 999999; // Um nÃºmero bem grande para "infinito"
+            // Adicionar limite de seguranÃ§a para calibraÃ§Ã£o, para nÃ£o andar "infinito"
             if (g_calState != CalState::Idle && stepsRemaining > 3000000) stepsRemaining = 3000000;
             targetTicks = t; // Guarda o alvo "infinito"
         } else {
-            // t é um valor relativo (0..g_knobTicksMax)
+            // t Ã© um valor relativo (0..g_knobTicksMax)
             t = clampi((int)t, 0, (int)g_knobTicksMax);
             targetTicks = t + g_knobCalMin;
 
@@ -454,11 +452,11 @@ static bool g_potControlActive = false;
             stepsRemaining = (uint32_t)abs(delta) * (uint32_t)cfg::STEPS_PER_TICK;
         }
 
-        // Proteção universal do Endstop: não permite mover para "baixo" (direção negativa) se já estiver acionado.
+        // ProteÃ§Ã£o universal do Endstop: nÃ£o permite mover para "baixo" (direÃ§Ã£o negativa) se jÃ¡ estiver acionado.
         if (g_homeStable && !dirPositive) {
             Serial.println("[MOTOR] Bloqueado: Endstop ativo.");
             requestStop();
-            // Força a posição para o mínimo calibrado para evitar dessincronização
+            // ForÃ§a a posiÃ§Ã£o para o mÃ­nimo calibrado para evitar dessincronizaÃ§Ã£o
             if (g_calState == CalState::Idle) {
                 posTicks = g_knobCalMin;
                 targetTicks = posTicks;
@@ -490,7 +488,7 @@ static bool g_potControlActive = false;
         if (!moving) return;
         stepsRemaining = 0;
         moving = false;
-        targetTicks = posTicks; // Sincroniza o alvo com a posição atual
+        targetTicks = posTicks; // Sincroniza o alvo com a posiÃ§Ã£o atual
 
         if (cfg::STEPPER_HOLD_MS > 0) {
             holdDisableAtMs = millis() + cfg::STEPPER_HOLD_MS;
@@ -504,7 +502,7 @@ static bool g_potControlActive = false;
         int32_t targetAbs = levelToAbsTicks(level0_100);
         int32_t relTarget = targetAbs - g_knobCalMin;
         int32_t relCurrent = posTicks - g_knobCalMin;
-        // Se o comando pedir mudanÇõÇœa mas arredondar para o mesmo tick, force 1 tick na direÇõÇœ desejada
+        // Se o comando pedir mudanÃ‡ÃµÃ‡Å“a mas arredondar para o mesmo tick, force 1 tick na direÃ‡ÃµÃ‡Å“ desejada
         if ((level0_100 != g_resLevel) && (relTarget == relCurrent)) {
           relTarget += (level0_100 > g_resLevel) ? -1 : 1;
         }
@@ -529,10 +527,10 @@ static bool g_potControlActive = false;
 
         if (stepsRemaining > 0) {
             stepsRemaining--;
-            // Lógica de malha aberta: atualiza a posição estimada baseado nos passos enviados
+            // LÃ³gica de malha aberta: atualiza a posiÃ§Ã£o estimada baseado nos passos enviados
             if ((stepsRemaining > 0) && (stepsRemaining % cfg::STEPS_PER_TICK == 0)) {
                 posTicks += (dirPositive ? 1 : -1);
-                // atualiza nível "ao vivo" (sem persistir)
+                // atualiza nÃ­vel "ao vivo" (sem persistir)
                 int32_t rel = posTicks - g_knobCalMin;
                 rel = clampi(rel, 0, (int)g_knobTicksMax);
                 g_knobTicks = rel;
@@ -541,7 +539,7 @@ static bool g_potControlActive = false;
         }
 
         if (stepsRemaining == 0) {
-          // Malha aberta: ao final do movimento, assume que a posição é o alvo.
+          // Malha aberta: ao final do movimento, assume que a posiÃ§Ã£o Ã© o alvo.
           if (targetTicks < 90000 && targetTicks > -90000) {
             posTicks = targetTicks;
             commitAbsTicks(posTicks); // Commita o estado (g_knobTicks, g_resLevel)
@@ -616,35 +614,89 @@ static bool g_potControlActive = false;
       g_crank_prevPulseUs = g_crank_lastPulseUs;
       g_crank_lastPulseUs = nowUs;
       g_crank_lastPulseMs = nowMs;
-      g_crank_lastAcceptedMs = nowMs;
+  g_crank_lastAcceptedMs = nowMs;
 
-      g_crankRevs++;
-      g_crankEventTime = time1024_from_ms(nowMs);
-    }
+  g_crankRevs++;
+  g_crankEventTime = time1024_from_ms(nowMs);
+}
 
-    // ======================================================
-    // KNOB helpers
-    // ======================================================
-    static inline void knobRecalcLevel() {
-      if (g_knobTicksMax <= 0) g_knobTicksMax = 1; // Evita divisão por zero
+// ======================================================
+// SENSORS: snapshot helper (copia seguro + calcula RPM)
+// ======================================================
+static MotionSample captureMotion(uint32_t nowMs) {
+  MotionSample m;
+  uint32_t wPrevUs, wLastUs, wLastMs;
+  uint32_t cPrevUs, cLastUs, cLastMs;
+
+  noInterrupts();
+  wPrevUs          = g_wheel_prevPulseUs;
+  wLastUs          = g_wheel_lastPulseUs;
+  wLastMs          = g_wheel_lastPulseMs;
+  m.wheelRevs      = g_wheelRevs;
+  m.wheelEventTime = g_wheelEventTime;
+
+  cPrevUs          = g_crank_prevPulseUs;
+  cLastUs          = g_crank_lastPulseUs;
+  cLastMs          = g_crank_lastPulseMs;
+  m.crankRevs      = g_crankRevs;
+  m.crankEventTime = g_crankEventTime;
+  interrupts();
+
+  m.wheelMoving = isMoving(nowMs, wLastMs);
+  m.crankMoving = isMoving(nowMs, cLastMs);
+
+  m.wheelRpm = m.wheelMoving ? (calcRpmFromPulses(wPrevUs, wLastUs) / (float)cfg::WHEEL_PULSES_PER_REV) : 0.0f;
+  m.crankRpm = m.crankMoving ? (calcRpmFromPulses(cPrevUs, cLastUs) / (float)cfg::CRANK_PULSES_PER_REV) : 0.0f;
+
+  m.wheelLastMs = wLastMs;
+  m.crankLastMs = cLastMs;
+  return m;
+}
+
+// ======================================================
+// KNOB helpers
+// ======================================================
+static inline void knobRecalcLevel() {
+      if (g_knobTicksMax <= 0) g_knobTicksMax = 1; // Evita divisÃ£o por zero
       g_knobTicks = clampi((int)g_knobTicks, 0, (int)g_knobTicksMax);
       const int32_t lvl = (g_knobTicksMax > 0) ? (((g_knobTicksMax - g_knobTicks) * 100 + (g_knobTicksMax / 2)) / g_knobTicksMax) : 100;
       g_resLevel = (uint8_t)clampi((int)lvl, 0, 100);
     }
 
-    static inline int32_t levelToAbsTicks(uint8_t level0_100) {
-      level0_100 = (uint8_t)clampi((int)level0_100, 0, 100);
-      const float ratio = (100.0f - (float)level0_100) / 100.0f;
-      int32_t rel = (int32_t)lroundf(ratio * (float)g_knobTicksMax);
-      rel = clampi((int)rel, 0, (int)g_knobTicksMax);
-      return g_knobCalMin + rel;
-    }
+static inline int32_t levelToAbsTicks(uint8_t level0_100) {
+  level0_100 = (uint8_t)clampi((int)level0_100, 0, 100);
+  const float ratio = (100.0f - (float)level0_100) / 100.0f;
+  int32_t rel = (int32_t)lroundf(ratio * (float)g_knobTicksMax);
+  rel = clampi((int)rel, 0, (int)g_knobTicksMax);
+  return g_knobCalMin + rel;
+}
+
+// Converte inclinaÃ§Ã£o alvo e multiplicador em ticks relativos.
+static void applyInclineTargetToStepper() {
+  const float inclinePct = (float)g_targetIncline_x10 / 10.0f;
+  const float mult = (float)g_inclineMultiplier_x10 / 10.0f;
+  float steps = inclinePct * mult;
+  // 0% = meio do range; +inclinaÃ§Ã£o => mais pesado (menos ticks)
+  int32_t rel = (int32_t)lroundf(((float)g_knobTicksMax / 2.0f) - steps);
+  rel = clampi((int)rel, 0, (int)g_knobTicksMax);
+  if (g_calibrated) {
+    g_stepper.requestTargetTicks(rel);
+  }
+}
+
+static void setTargetIncline(int16_t incline_x10) {
+  // Limita Ã  faixa tÃ­pica -20.0% .. 20.0%
+  if (incline_x10 < -200) incline_x10 = -200;
+  if (incline_x10 >  200) incline_x10 =  200;
+  g_targetIncline_x10 = incline_x10;
+  applyInclineTargetToStepper();
+}
 
     static inline void knobApplyTicks(int deltaTicks, int8_t dir) {
       return; // Disabled: open-loop only
       if (deltaTicks == 0) return;
-      g_stepper.posTicks += deltaTicks; // Atualiza a posição absoluta do motor
-      g_knobTicks = g_stepper.posTicks - g_knobCalMin; // Atualiza a posição relativa do knob
+      g_stepper.posTicks += deltaTicks; // Atualiza a posiÃ§Ã£o absoluta do motor
+      g_knobTicks = g_stepper.posTicks - g_knobCalMin; // Atualiza a posiÃ§Ã£o relativa do knob
       g_knobDir = dir;
       knobRecalcLevel();
       g_knobDirty = true;
@@ -652,7 +704,7 @@ static bool g_potControlActive = false;
     }
 
     static inline void knobResetToZero() {
-      g_stepper.posTicks = 0; // O sensor de HOME define a posição absoluta como 0
+      g_stepper.posTicks = 0; // O sensor de HOME define a posiÃ§Ã£o absoluta como 0
       g_knobTicks = g_stepper.posTicks - g_knobCalMin;
       g_knobDir = 0;
       knobRecalcLevel();
@@ -782,11 +834,11 @@ static bool g_potControlActive = false;
             g_calBottomTicks = g_stepper.posTicks;
             delay(200); // Pequena pausa para estabilizar
             g_calState = CalState::AscendFromLimit;
-            g_stepper.requestTargetTicks(99999); // Começa a subir
+            g_stepper.requestTargetTicks(99999); // ComeÃ§a a subir
             Serial.print("[CAL] Fundo no switch em "); Serial.print(g_calBottomTicks);
             Serial.println(". Subindo. Clique para marcar o topo.");
         } else if (g_calState == CalState::Idle) {
-            // Ancora a posição absoluta para o mínimo calibrado
+            // Ancora a posiÃ§Ã£o absoluta para o mÃ­nimo calibrado
             commitAbsTicks(g_knobCalMin);
             Serial.println("[HOME] acionou: absTicks = calMin (ancora)");
         }
@@ -807,7 +859,7 @@ static bool g_potControlActive = false;
     }
 
     static void potPollControl(uint32_t nowMs) {
-      if (!g_potControlActive) return; // Só controla via potenciômetro após calibrar tudo na sessão atual
+      if (!g_potControlActive) return; // SÃ³ controla via potenciÃ´metro apÃ³s calibrar tudo na sessÃ£o atual
       if ((int32_t)(nowMs - g_potNextReadMs) < 0) return;
       g_potNextReadMs = nowMs + cfg::POT_SAMPLE_MS;
 
@@ -849,21 +901,21 @@ static bool g_potControlActive = false;
         return;
       }
 
-      // Verifica mudança de estado estável (pressionado/liberado)
+      // Verifica mudanÃ§a de estado estÃ¡vel (pressionado/liberado)
       if (active != g_resetBtnStable) {
         g_resetBtnStable = active;
-        if (g_resetBtnStable) { // Botão foi pressionado
+        if (g_resetBtnStable) { // BotÃ£o foi pressionado
           g_resetBtnPressedAtMs = nowMs;
-        } else { // Botão foi liberado (clique curto)
-          if (g_resetBtnPressedAtMs > 0) { // Foi um clique válido (não um clique longo já tratado)
+        } else { // BotÃ£o foi liberado (clique curto)
+          if (g_resetBtnPressedAtMs > 0) { // Foi um clique vÃ¡lido (nÃ£o um clique longo jÃ¡ tratado)
             
-            // --- Detecção de Double-Click ---
+            // --- DetecÃ§Ã£o de Double-Click ---
             if ((nowMs - g_lastClickMs) < 400) { // Janela de 400ms para double-click
                 g_lastClickMs = 0; // Consome o evento de double-click
                 Serial.println("[BTN] Double-click: Parada de emergencia!");
                 g_stepper.requestStop();
 
-                // Aborta qualquer calibração em andamento
+                // Aborta qualquer calibraÃ§Ã£o em andamento
                 if (g_calState != CalState::Idle) {
                     g_calState = CalState::Idle;
                     g_readySaveTimeoutMs = 0;
@@ -871,11 +923,11 @@ static bool g_potControlActive = false;
                 }
                 if (g_potCalState != PotCalState::Done) {
                     g_potCalState = PotCalState::Done;
-                    g_potControlActive = g_potCalibrated; // Só reativa se já estava calibrado antes
+                    g_potControlActive = g_potCalibrated; // SÃ³ reativa se jÃ¡ estava calibrado antes
                     Serial.println("[POT-CAL] Calibracao do Potenciometro abortada.");
                 }
             } else {
-              // --- Lógica de Single-Click ---
+              // --- LÃ³gica de Single-Click ---
               g_lastClickMs = nowMs;
 
               if (g_calState == CalState::Idle) {
@@ -885,13 +937,13 @@ static bool g_potControlActive = false;
                 g_stepper.requestStop(); // Para o motor
                 g_calTopTicks = g_stepper.posTicks;
                 g_calState = CalState::ReadySave;
-                g_readySaveTimeoutMs = nowMs + 5000; // Agenda o salvamento automático
+                g_readySaveTimeoutMs = nowMs + 5000; // Agenda o salvamento automÃ¡tico
                 Serial.print("[CAL] Topo em "); Serial.print(g_calTopTicks);
                 Serial.println(". Aguarde 5s para salvar ou clique para reiniciar.");
               } else if (g_calState == CalState::ReadySave) {
-                // Reinicia a calibração se o usuário clicar dentro da janela de 5s
-                g_readySaveTimeoutMs = 0; // Cancela o salvamento automático
-                g_stepper.posTicks = 0; // Reseta a referência de posição para a calibração
+                // Reinicia a calibraÃ§Ã£o se o usuÃ¡rio clicar dentro da janela de 5s
+                g_readySaveTimeoutMs = 0; // Cancela o salvamento automÃ¡tico
+                g_stepper.posTicks = 0; // Reseta a referÃªncia de posiÃ§Ã£o para a calibraÃ§Ã£o
                 g_stepper.targetTicks = 0;
                 g_calState = CalState::DescendToLimit;
                 g_calTopTicks = INVALID_CAL_TICK; g_calBottomTicks = INVALID_CAL_TICK;
@@ -904,12 +956,12 @@ static bool g_potControlActive = false;
         }
       }
 
-      // Verifica clique longo (5s) - apenas para INICIAR a calibração
+      // Verifica clique longo (5s) - apenas para INICIAR a calibraÃ§Ã£o
       if (g_resetBtnStable && g_resetBtnPressedAtMs > 0 && (nowMs - g_resetBtnPressedAtMs >= 5000)) {
-        g_resetBtnPressedAtMs = 0; // Consome o clique longo para não repetir
+        g_resetBtnPressedAtMs = 0; // Consome o clique longo para nÃ£o repetir
 
         if (g_calState == CalState::Idle) {
-          g_stepper.posTicks = 0; // Reseta a referência de posição para a calibração
+          g_stepper.posTicks = 0; // Reseta a referÃªncia de posiÃ§Ã£o para a calibraÃ§Ã£o
           g_stepper.targetTicks = 0;
           g_calState = CalState::DescendToLimit;
           g_calTopTicks = INVALID_CAL_TICK; g_calBottomTicks = INVALID_CAL_TICK;
@@ -918,7 +970,7 @@ static bool g_potControlActive = false;
         }
       }
 
-      // Verifica timeout para salvamento automático
+      // Verifica timeout para salvamento automÃ¡tico
       if (g_calState == CalState::ReadySave && g_readySaveTimeoutMs > 0 && nowMs >= g_readySaveTimeoutMs) {
         g_readySaveTimeoutMs = 0; // Consome o timeout
 
@@ -942,7 +994,7 @@ static bool g_potControlActive = false;
               Serial.println("\n[POT-CAL] Iniciando calibracao do potenciometro...");
               Serial.println("[POT-CAL] 1. Gire para a posicao MAXIMA e clique no botao.");
           }
-          // Move para a posição mais frouxa (topo manual) após salvar.
+          // Move para a posiÃ§Ã£o mais frouxa (topo manual) apÃ³s salvar.
           // int32_t targetTicksAfterCal = (g_calTopTicks > g_calBottomTicks) ? g_knobTicksMax : 0;
           // g_stepper.requestTargetTicks(targetTicksAfterCal);
         } else {
@@ -1059,7 +1111,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 
     logPrefix("FTMS RX");
     dumpHexBuf2(p, n);
-    // Log consolidado para telemetria de comunicação
+    // Log consolidado para telemetria de comunicaÃ§Ã£o
     Serial.print("[COMM RX FTMS] len="); Serial.print((unsigned)n);
     Serial.print(" op=0x"); Serial.print(n > 0 ? p[0] : 0, HEX);
     Serial.print(" grant="); Serial.println(g_ftmsControlGranted ? 1 : 0);
@@ -1074,11 +1126,11 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         Serial.print("OpCode=0x"); Serial.print(op, HEX);
         Serial.print(" controlGranted="); Serial.println(g_ftmsControlGranted ? 1 : 0);
 
-        // Alguns clientes (Zwift em free ride, por exemplo) nÐ†o enviam Request Control (0x00)
+        // Alguns clientes (Zwift em free ride, por exemplo) nÃâ€ o enviam Request Control (0x00)
         // antes de mandar outros comandos. Sem o grant, todos os opcodes abaixo eram
-        // recusados e o knob sÐ† comeÓßava a responder depois que o app iniciava um workout
+        // recusados e o knob sÃâ€  comeÃ“ÃŸava a responder depois que o app iniciava um workout
         // e finalmente fazia o Request Control. Para alinhar com o comportamento do
-        // SmartSpin2k, concedemos controle automaticamente no primeiro opcode v‡lido.
+        // SmartSpin2k, concedemos controle automaticamente no primeiro opcode vâ€¡lido.
         if (!g_ftmsControlGranted && op != 0x00) {
           g_ftmsControlGranted = true;
           logPrefix("[FTMS]");
@@ -1233,7 +1285,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             Serial.print(" rollCoeff="); Serial.print((int)rolling);
             Serial.print(" windCoeff="); Serial.println((int)windRes);
 
-            // Alguns apps enviam um pacote placeholder todo zerado no começo; ignore apenas esse caso.
+            // Alguns apps enviam um pacote placeholder todo zerado no comeÃ§o; ignore apenas esse caso.
             const bool allZeroPlaceholder = (grade_x100 == 0 && wind_x100 == 0 && rolling == 0 && windRes == 0);
             const bool ignorePlaceholder = allZeroPlaceholder && !g_ftmsRideStarted && !g_ftmsSimPrimed;
             if (ignorePlaceholder) {
@@ -1273,7 +1325,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         uint8_t tgt = p[0];
         tgt = (uint8_t)clampi(tgt, 0, 100);
 
-        // pede movimentação
+        // pede movimentaÃ§Ã£o
         g_stepper.requestTargetLevel(tgt);
 
     #if LOG_RES_RX
@@ -1361,7 +1413,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
         // ======================================================
         // PERFIL FTMS (TRAINER) - MODO EXCLUSIVO
         // ======================================================
-        // --- Serviço FTMS ---
+        // --- ServiÃ§o FTMS ---
         BLEService* ftms = server->createService(FTMS_SERVICE_UUID);
 
         // 0x2ACC - Feature (8 bytes)
@@ -1427,7 +1479,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
 
         ftms->start();
 
-    // --- Serviço CPS (recomendado mesmo em modo FTMS) ---
+    // --- ServiÃ§o CPS (recomendado mesmo em modo FTMS) ---
     if (cfg::ENABLE_CPS_SERVICE) {
       BLEService *cps = server->createService(CPS_SERVICE_UUID);
 
@@ -1447,7 +1499,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
         // ======================================================
         // PERFIL CSC (SENSOR) - MODO LEGADO
         // ======================================================
-        // --- Serviço CSC ---
+        // --- ServiÃ§o CSC ---
         BLEService *csc = server->createService(CSC_SERVICE_UUID);
         uint16_t featureFlags = 0x0003; // Wheel + Crank suportados
         g_cscFeature = csc->createCharacteristic(CSC_FEATURE_UUID, BLECharacteristic::PROPERTY_READ);
@@ -1468,7 +1520,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
         g_scControlPoint->setCallbacks(new SCControlPointCallbacks());
         csc->start();
 
-        // --- Serviço CPS (opcional) ---
+        // --- ServiÃ§o CPS (opcional) ---
         if (cfg::ENABLE_CPS_SERVICE) {
           BLEService *cps = server->createService(CPS_SERVICE_UUID);
           uint32_t cpsFeat = 0;
@@ -1483,7 +1535,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
         }
       }
 
-      // --- Serviço custom SmartSpin2k (inclinação/multiplicador) ---
+      // --- ServiÃ§o custom SmartSpin2k (inclinaÃ§Ã£o/multiplicador) ---
       BLEService* ss2k = server->createService(SS2K_SERVICE_UUID);
       g_ss2kChar = ss2k->createCharacteristic(SS2K_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
       auto* dSs = new BLE2902();
@@ -1545,7 +1597,7 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
     }
 
     // ======================================================
-    // Notify helpers (CSC payload variável + flags dinâmicos)
+    // Notify helpers (CSC payload variÃ¡vel + flags dinÃ¢micos)
     // ======================================================
     static void sendCscMeasurementDynamic(bool includeWheel, uint32_t wheelRevs, uint16_t wheelEvt,
                                           bool includeCrank, uint16_t crankRevs, uint16_t crankEvt) {
@@ -1591,17 +1643,17 @@ class Ss2kCallbacks : public BLECharacteristicCallbacks {
     #endif
     }
 
-static TxSnapshot buildTxSnapshot(float wheelRpm, float crankRpm, int16_t powerW, uint8_t resistanceLevel0_100) {
+static TxSnapshot buildTxSnapshot(const MotionSample& motion, int16_t powerW, uint8_t resistanceLevel0_100) {
   TxSnapshot snap;
-  snap.wheelRpm = wheelRpm;
-  // Cadência efetiva: usa crank se disponível, senão calcula a partir da roda/razão.
-  float cadRpm = crankRpm;
-  if (cadRpm <= 0.0f && wheelRpm > 0.0f) {
-    cadRpm = wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
+  snap.wheelRpm = motion.wheelRpm;
+  // CadÃªncia efetiva: usa crank se disponÃ­vel, senÃ£o calcula a partir da roda/razÃ£o.
+  float cadRpm = motion.crankRpm;
+  if (cadRpm <= 0.0f && motion.wheelRpm > 0.0f) {
+    cadRpm = motion.wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
   }
   snap.crankRpm = cadRpm;
 
-  float wheelRpmForSpeed = (wheelRpm > 1.0f) ? wheelRpm : (crankRpm * g_gearRatio_filt);
+  float wheelRpmForSpeed = (motion.wheelRpm > 1.0f) ? motion.wheelRpm : (motion.crankRpm * g_gearRatio_filt);
   if (wheelRpmForSpeed < 1.0f) wheelRpmForSpeed = 0.0f;
   snap.kmh = wheelRpmForSpeed * cfg::WHEEL_CIRC_M * 60.0f / 1000.0f;
   if (snap.kmh < 0.0f) snap.kmh = 0.0f;
@@ -1653,23 +1705,23 @@ static void sendCyclingPower(const TxSnapshot& snap) {
         buf[offset++] = value;
     }
 
-    // Envia notificação FTMS Indoor Bike Data (0x2AD2)
+    // Envia notificaÃ§Ã£o FTMS Indoor Bike Data (0x2AD2)
     static void sendIndoorBikeData(const TxSnapshot& snap) {
       if (!g_indoorBikeData) return;
       if (!g_connected || !g_cccdFtms2AD2) return;
       int16_t powerW = g_calibrated ? snap.powerW : 0;
       uint8_t resLevel = g_calibrated ? snap.resistanceLevel : 0;
 
-      // Flags FTMS 2AD2: Cadence + Resistance + Power (Speed vem logo após flags e é tratado como "base")
+      // Flags FTMS 2AD2: Cadence + Resistance + Power (speed é implícita)
       const uint16_t flags = (1u << 2) | (1u << 5) | (1u << 6);
 
-      uint8_t data[9];
+      uint8_t data[11];
       int o = 0;
       write_u16_le(data, o, flags);
-      write_u16_le(data, o, snap.speed_0p01);
-      write_u16_le(data, o, snap.cadence_0p5);
-      write_u8    (data, o, resLevel);
-      write_s16_le(data, o, powerW);
+      write_u16_le(data, o, snap.speed_0p01);    // 0.01 km/h
+      write_u16_le(data, o, snap.cadence_0p5);   // 0.5 rpm
+      write_s16_le(data, o, snap.resistance_x10);// 0.1 units
+      write_s16_le(data, o, powerW);             // watts
 
       g_indoorBikeData->setValue(data, o);
       g_indoorBikeData->notify();
@@ -1688,9 +1740,9 @@ static void sendCyclingPower(const TxSnapshot& snap) {
     }
 
     // ======================================================
-    // POWER: cálculo robusto (anti-spike crank)
+    // POWER: cÃ¡lculo robusto (anti-spike crank)
     // ======================================================
-    static void updateAndNotifyPower(uint32_t nowMs, float wheelRpm, float crankRpm, bool wheelMoving, bool crankMoving) {
+    static void updateAndNotifyPower(uint32_t nowMs, const MotionSample& motion) {
       if (nowMs - g_lastPowerNotifyMs < cfg::POWER_NOTIFY_MS) return;
       g_lastPowerNotifyMs = nowMs;
 
@@ -1701,13 +1753,13 @@ static void sendCyclingPower(const TxSnapshot& snap) {
         return;
       }
 
-      const bool crankValid = crankMoving && (crankRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
-      const bool wheelValid = wheelMoving && (wheelRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
+      const bool crankValid = motion.crankMoving && (motion.crankRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
+      const bool wheelValid = motion.wheelMoving && (motion.wheelRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
 
-      // Atualiza razão engrenagem somente quando ambos os sensores estão ativos e plausíveis.
+      // Atualiza razÃ£o engrenagem somente quando ambos os sensores estÃ£o ativos e plausÃ­veis.
       if (wheelValid && crankValid &&
-          wheelRpm >= cfg::POWER_MIN_RPM_FOR_RATIO && crankRpm >= cfg::POWER_MIN_RPM_FOR_RATIO) {
-        const float ratioNow = wheelRpm / crankRpm;
+          motion.wheelRpm >= cfg::POWER_MIN_RPM_FOR_RATIO && motion.crankRpm >= cfg::POWER_MIN_RPM_FOR_RATIO) {
+        const float ratioNow = motion.wheelRpm / motion.crankRpm;
         if (ratioNow >= cfg::RATIO_PLAUSIBLE_MIN && ratioNow <= cfg::RATIO_PLAUSIBLE_MAX) {
           g_gearRatio_filt = g_gearRatio_filt + cfg::GEAR_ALPHA * (ratioNow - g_gearRatio_filt);
         }
@@ -1718,21 +1770,21 @@ static void sendCyclingPower(const TxSnapshot& snap) {
       float rpmUsed = 0.0f;
 
       if (crankValid) {
-        rpmUsed = crankRpm;
+        rpmUsed = motion.crankRpm;
         rpmSrc = RpmSource::Crank;
       } else if (wheelValid) {
-        rpmUsed = wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
+        rpmUsed = motion.wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
         rpmSrc = RpmSource::Wheel;
-        // Estatística antiga mantida para debug: usamos roda em vez de pedivela.
+        // EstatÃ­stica antiga mantida para debug: usamos roda em vez de pedivela.
         g_dbgCrankRejected++;
       } else {
         rpmUsed = 0.0f;
         rpmSrc = RpmSource::Zero;
       }
 
-      // Se o pedivela é válido, não aceite rpmUsed muito baixo.
+      // Se o pedivela Ã© vÃ¡lido, nÃ£o aceite rpmUsed muito baixo.
       if (crankValid && rpmUsed < cfg::POWER_MIN_RPM_FOR_POWER) {
-        rpmUsed = crankRpm;
+        rpmUsed = motion.crankRpm;
         rpmSrc = RpmSource::Crank;
       }
 
@@ -1741,7 +1793,7 @@ static void sendCyclingPower(const TxSnapshot& snap) {
         g_powerW_raw  = 0.0f;
         g_powerW_filt = 0.0f;
         g_powerW_toSend = 0;
-        // Não precisa de `return` aqui, pois os cálculos abaixo já resultarão em zero.
+        // NÃ£o precisa de `return` aqui, pois os cÃ¡lculos abaixo jÃ¡ resultarÃ£o em zero.
         // Apenas garantimos que o estado do filtro seja limpo.
       }
       // =========================================
@@ -1762,7 +1814,7 @@ static void sendCyclingPower(const TxSnapshot& snap) {
       g_powerW_toSend = (int16_t)wSend;
 
     #if DEBUG_SERIAL
-      // Snapshot de estado reduzido (throttled) para evitar spam; foco na comunicação BLE.
+      // Snapshot de estado reduzido (throttled) para evitar spam; foco na comunicaÃ§Ã£o BLE.
       static uint32_t lastDbg = 0;
       if (nowMs - lastDbg >= LOG_THROTTLE_MS) {
         lastDbg = nowMs;
@@ -1770,8 +1822,8 @@ static void sendCyclingPower(const TxSnapshot& snap) {
         Serial.print("[STATE] knobTicks="); Serial.print((int)g_knobTicks);
         Serial.print(" lvl="); Serial.print((int)g_resLevel);
         Serial.print(" stpMov="); Serial.print(g_stepper.moving ? 1 : 0);
-        Serial.print(" wheelRpm="); Serial.print(wheelRpm, 1);
-        Serial.print(" crankRpm="); Serial.print(crankRpm, 1);
+        Serial.print(" wheelRpm="); Serial.print(motion.wheelRpm, 1);
+        Serial.print(" crankRpm="); Serial.print(motion.crankRpm, 1);
         Serial.print(" rpmUsed="); Serial.print(rpmUsed, 1);
         Serial.print(" src=");
         Serial.print(rpmSrc == RpmSource::Crank ? "CRANK" : (rpmSrc == RpmSource::Wheel ? "WHEEL" : "ZERO"));
@@ -1781,12 +1833,41 @@ static void sendCyclingPower(const TxSnapshot& snap) {
     #endif
     }
 
+// ======================================================
+// BLE notifications (CSC/CPS/FTMS) usando MotionSample centralizado
+// ======================================================
+static void serviceBleNotifications(uint32_t nowMs, const MotionSample& motion) {
+  static uint32_t lastSendMs = 0;
+  if (nowMs - lastSendMs < cfg::SEND_INTERVAL_MS) return;
+  lastSendMs = nowMs;
+
+  if (g_connected && !cfg::ENABLE_FTMS && g_cscMeasurement && (motion.wheelMoving || motion.crankMoving)) {
+    sendCscMeasurementDynamic(
+      motion.wheelMoving, motion.wheelRevs, motion.wheelEventTime,
+      motion.crankMoving, motion.crankRevs, motion.crankEventTime
+    );
+  }
+
+  if (!g_connected) return;
+
+  TxSnapshot snap = buildTxSnapshot(motion, g_powerW_toSend, g_resLevel);
+
+  if (cfg::ENABLE_CPS_SERVICE && g_cpsMeasurement) {
+    sendCyclingPower(snap);
+  }
+
+  if (cfg::ENABLE_FTMS && g_cccdFtms2AD2 && nowMs - g_lastFtmsNotifyMs >= cfg::SEND_INTERVAL_MS) {
+    g_lastFtmsNotifyMs = nowMs;
+    sendIndoorBikeData(snap);
+  }
+}
+
     // ======================================================
     // Knob + Resistance notify
     // ======================================================
     static void updateAndNotifyKnob(uint32_t nowMs) {
-      // No modo MOTOR+ENDSTOP, esta função apenas lida com o sensor HOME e persistência.
-      // A lógica de encoder/knob manual foi removida.
+      // No modo MOTOR+ENDSTOP, esta funÃ§Ã£o apenas lida com o sensor HOME e persistÃªncia.
+      // A lÃ³gica de encoder/knob manual foi removida.
       knobPollHomeSensor(nowMs);
 
       // Persistencia
@@ -1807,6 +1888,50 @@ static void sendCyclingPower(const TxSnapshot& snap) {
         }
       }
     }
+
+// ======================================================
+// ERG controller (separado para clareza de componentes)
+// ======================================================
+static void serviceErgController(uint32_t nowMs, const MotionSample& motion) {
+  if (!(cfg::ENABLE_FTMS && g_ergEnabled && g_ftmsControlGranted && g_ftmsMode == FtmsMode::TargetPower)) {
+    return;
+  }
+  if (nowMs - g_lastErgUpdateMs < cfg::ERG_UPDATE_MS) return;
+  g_lastErgUpdateMs = nowMs;
+
+  if (motion.crankRpm > 5.0f) {
+    int error = g_ergTargetWatts - g_powerW_toSend;
+
+    // Integral com anti-windup
+    g_ergIntegral += error * (cfg::ERG_UPDATE_MS / 1000.0f); // integral no tempo
+    if (g_ergIntegral > cfg::ERG_INTEGRAL_MAX) g_ergIntegral = cfg::ERG_INTEGRAL_MAX;
+    if (g_ergIntegral < cfg::ERG_INTEGRAL_MIN) g_ergIntegral = cfg::ERG_INTEGRAL_MIN;
+
+    float p_term = cfg::ERG_KP * error;
+    float i_term = cfg::ERG_KI * g_ergIntegral;
+
+    float deltaLevel = p_term + i_term;
+    int deltaLevelInt = (int)lroundf(deltaLevel);
+    deltaLevelInt = clampi(deltaLevelInt, -cfg::ERG_MAX_DELTA_LEVEL, cfg::ERG_MAX_DELTA_LEVEL);
+
+    // O novo nÃ­vel Ã© o nÃ­vel atual + o delta calculado (clampado para evitar saltos).
+    int newLevel = clampi((int)g_resLevel + deltaLevelInt, 0, 100);
+
+    if (!g_stepper.moving) {
+      g_stepper.requestTargetLevel((uint8_t)newLevel);
+    }
+
+  #if DEBUG_SERIAL
+    Serial.print("[ERG] Tgt:"); Serial.print(g_ergTargetWatts);
+    Serial.print(" W, Meas:"); Serial.print(g_powerW_toSend);
+    Serial.print(" W, Err:"); Serial.print(error);
+    Serial.print(", P:"); Serial.print(p_term, 1);
+    Serial.print(", I:"); Serial.print(i_term, 1);
+    Serial.print(", CurLvl:"); Serial.print(g_resLevel);
+    Serial.print(", NewLvl:"); Serial.println(newLevel);
+  #endif
+  }
+}
 
     static void updateOledCalibrationStatus(uint32_t nowMs) {
       display.clearDisplay();
@@ -1854,13 +1979,13 @@ static void sendCyclingPower(const TxSnapshot& snap) {
     // ======================================================
     // OLED update
     // ======================================================
-    static void updateOled(uint32_t nowMs, float wheelRpm, float crankRpm) {
+    static void updateOled(uint32_t nowMs, const MotionSample& motion) {
       static uint32_t last = 0;
       if (!g_oledOk) return;
       if (nowMs - last < cfg::OLED_UPDATE_MS) return;
       last = nowMs;
 
-      if (g_calState != CalState::Idle) { // Se estiver em calibração, mostra o status da calibração
+      if (g_calState != CalState::Idle) { // Se estiver em calibraÃ§Ã£o, mostra o status da calibraÃ§Ã£o
         updateOledCalibrationStatus(nowMs);
         return;
       }
@@ -1874,10 +1999,10 @@ static void sendCyclingPower(const TxSnapshot& snap) {
       const float knobTurnsMax = (g_knobTicksMax > 0) ? ((float)g_knobTicksMax / ticksPerRev) : 0.0f;
 
       display.setCursor(0, 0);
-      display.print("Wheel RPM: "); display.println(wheelRpm, 1);
+      display.print("Wheel RPM: "); display.println(motion.wheelRpm, 1);
 
       display.setCursor(0, 10);
-      display.print("Crank RPM: "); display.println(crankRpm, 1);
+      display.print("Crank RPM: "); display.println(motion.crankRpm, 1);
 
       display.setCursor(0, 20);
       display.print("Knob: "); display.print((int)g_resLevel); display.print("%  ");
@@ -2028,7 +2153,7 @@ static void sendCyclingPower(const TxSnapshot& snap) {
 
 
 
-            // A inicialização do estado do Knob/Motor foi movida para o final do setup() para garantir consistência.        
+            // A inicializaÃ§Ã£o do estado do Knob/Motor foi movida para o final do setup() para garantir consistÃªncia.        
           g_resetBtnStable = false;
           g_resetBtnLast = false;
           g_resetBtnChangeMs = millis();
@@ -2038,7 +2163,7 @@ static void sendCyclingPower(const TxSnapshot& snap) {
           g_homeChangeMs = millis();
         
             g_knobDir = 0;
-            // A chamada a knobRecalcLevel() agora é feita dentro de commitAbsTicks().
+            // A chamada a knobRecalcLevel() agora Ã© feita dentro de commitAbsTicks().
           
       g_potLastTargetTicks = g_knobTicks;
       g_potNextReadMs = millis();
@@ -2069,9 +2194,7 @@ static void sendCyclingPower(const TxSnapshot& snap) {
 
       setupBle();
     }
-
     void loop() {
-      static uint32_t lastSendMs = 0;
       const uint32_t nowMs = millis();
 
       // Serial: Lxx / Txx
@@ -2082,139 +2205,35 @@ static void sendCyclingPower(const TxSnapshot& snap) {
       g_stepper.serviceHold();
 
       handleCalibrationAndResetButton(nowMs);
-      // 1) Atualiza knob e notifica level
       updateAndNotifyKnob(nowMs);
 
-      // 2) Copia pulsos wheel/crank fora de interrupção
-      uint32_t wPrevUs, wLastUs, wLastMs;
-      uint32_t cPrevUs, cLastUs, cLastMs;
-
-      noInterrupts();
-      wPrevUs = g_wheel_prevPulseUs;
-      wLastUs = g_wheel_lastPulseUs;
-      wLastMs = g_wheel_lastPulseMs;
-
-      cPrevUs = g_crank_prevPulseUs;
-      cLastUs = g_crank_lastPulseUs;
-      cLastMs = g_crank_lastPulseMs;
-      interrupts();
-
-  // 3) Calcula RPM já com PPR
-  const bool wheelMoving = isMoving(nowMs, wLastMs);
-  const bool crankMoving = isMoving(nowMs, cLastMs);
-
-  float wheelRpm = wheelMoving ? (calcRpmFromPulses(wPrevUs, wLastUs) / (float)cfg::WHEEL_PULSES_PER_REV) : 0.0f;
-  float crankRpm = crankMoving ? (calcRpmFromPulses(cPrevUs, cLastUs) / (float)cfg::CRANK_PULSES_PER_REV) : 0.0f;
+      // Snapshot único dos sensores de movimento
+      MotionSample motion = captureMotion(nowMs);
 
 #if DEBUG_SERIAL
-  // Log leve para validar sensores (pulsos e movimento) a cada ~LOG_THROTTLE_MS
-  {
-    static uint32_t lastSenseLog = 0;
-    if (nowMs - lastSenseLog >= LOG_THROTTLE_MS) {
-      lastSenseLog = nowMs;
-      Serial.print("[SENSE] wheelMoving="); Serial.print(wheelMoving ? 1 : 0);
-      Serial.print(" rpm="); Serial.print(wheelRpm, 1);
-      Serial.print(" lastMs="); Serial.print(wLastMs);
-      Serial.print(" crankMoving="); Serial.print(crankMoving ? 1 : 0);
-      Serial.print(" rpm="); Serial.print(crankRpm, 1);
-      Serial.print(" lastMs="); Serial.print(cLastMs);
-      Serial.print(" home="); Serial.print(g_homeStable ? 1 : 0);
-      Serial.print(" knobTicks="); Serial.print((int)g_knobTicks);
-      Serial.print(" lvl="); Serial.print((int)g_resLevel);
-      Serial.println();
-    }
-  }
+      // Log leve para validar sensores (pulsos e movimento) a cada ~LOG_THROTTLE_MS
+      {
+        static uint32_t lastSenseLog = 0;
+        if (nowMs - lastSenseLog >= LOG_THROTTLE_MS) {
+          lastSenseLog = nowMs;
+          Serial.print("[SENSE] wheelMoving="); Serial.print(motion.wheelMoving ? 1 : 0);
+          Serial.print(" rpm="); Serial.print(motion.wheelRpm, 1);
+          Serial.print(" lastMs="); Serial.print(motion.wheelLastMs);
+          Serial.print(" crankMoving="); Serial.print(motion.crankMoving ? 1 : 0);
+          Serial.print(" rpm="); Serial.print(motion.crankRpm, 1);
+          Serial.print(" lastMs="); Serial.print(motion.crankLastMs);
+          Serial.print(" home="); Serial.print(g_homeStable ? 1 : 0);
+          Serial.print(" knobTicks="); Serial.print((int)g_knobTicks);
+          Serial.print(" lvl="); Serial.print((int)g_resLevel);
+          Serial.println();
+        }
+      }
 #endif
 
-  // 4) Potência
-  updateAndNotifyPower(nowMs, wheelRpm, crankRpm, wheelMoving, crankMoving);
-
-      // 5) OLED
-      updateOled(nowMs, wheelRpm, crankRpm);
-
-      // 6) CSC notify (payload variável)
-      if (nowMs - lastSendMs >= cfg::SEND_INTERVAL_MS) {
-        lastSendMs = nowMs;
-
-        uint32_t wheelRevs;
-        uint16_t wheelEvt;
-
-        uint16_t crankRevs;
-        uint16_t crankEvt;
-
-        noInterrupts();
-        wheelRevs   = g_wheelRevs;
-        wheelEvt    = g_wheelEventTime;
-
-        crankRevs   = g_crankRevs;
-        crankEvt    = g_crankEventTime;
-        interrupts();
-
-        if (g_connected && !cfg::ENABLE_FTMS && g_cscMeasurement && (wheelMoving || crankMoving)) {
-          sendCscMeasurementDynamic(
-            wheelMoving, wheelRevs, wheelEvt,
-            crankMoving, crankRevs, crankEvt
-          );
-        }
-
-        // 7) Notificações CPS/FTMS a partir do mesmo snapshot
-        if (g_connected) {
-          TxSnapshot snap = buildTxSnapshot(wheelRpm, crankRpm, g_powerW_toSend, g_resLevel);
-
-          if (cfg::ENABLE_CPS_SERVICE && g_cpsMeasurement) {
-            sendCyclingPower(snap);
-          }
-
-          if (cfg::ENABLE_FTMS && g_cccdFtms2AD2 && nowMs - g_lastFtmsNotifyMs >= cfg::SEND_INTERVAL_MS) {
-            g_lastFtmsNotifyMs = nowMs;
-            // FIX B & C: Notificar sempre o payload completo do Indoor Bike Data, incluindo Speed.
-            sendIndoorBikeData(snap);
-          }
-        }
-      }
-
-      // 8) ERG Mode controller
-      if (cfg::ENABLE_FTMS && g_ergEnabled && g_ftmsControlGranted && g_ftmsMode == FtmsMode::TargetPower && nowMs - g_lastErgUpdateMs >= cfg::ERG_UPDATE_MS) {
-        g_lastErgUpdateMs = nowMs;
-
-        // Só aplica ERG se estiver pedalando
-        if (crankRpm > 5.0f) {
-          int error = g_ergTargetWatts - g_powerW_toSend;
-          
-          // Integral com anti-windup
-          g_ergIntegral += error * (cfg::ERG_UPDATE_MS / 1000.0f); // integral no tempo
-          if (g_ergIntegral > cfg::ERG_INTEGRAL_MAX) g_ergIntegral = cfg::ERG_INTEGRAL_MAX;
-          if (g_ergIntegral < cfg::ERG_INTEGRAL_MIN) g_ergIntegral = cfg::ERG_INTEGRAL_MIN;
-
-          float p_term = cfg::ERG_KP * error;
-          float i_term = cfg::ERG_KI * g_ergIntegral;
-
-          float deltaLevel = p_term + i_term;
-          int deltaLevelInt = (int)lroundf(deltaLevel);
-          deltaLevelInt = clampi(deltaLevelInt, -cfg::ERG_MAX_DELTA_LEVEL, cfg::ERG_MAX_DELTA_LEVEL);
-
-          // O novo nível é o nível atual + o delta calculado (clampado para evitar saltos).
-          int newLevel = clampi((int)g_resLevel + deltaLevelInt, 0, 100);
-
-          if (!g_stepper.moving) {
-            g_stepper.requestTargetLevel((uint8_t)newLevel);
-          }
-          
-          #if DEBUG_SERIAL
-            Serial.print("[ERG] Tgt:"); Serial.print(g_ergTargetWatts);
-            Serial.print(" W, Meas:"); Serial.print(g_powerW_toSend);
-            Serial.print(" W, Err:"); Serial.print(error);
-            Serial.print(", P:"); Serial.print(p_term, 1);
-            Serial.print(", I:"); Serial.print(i_term, 1);
-            Serial.print(", CurLvl:"); Serial.print(g_resLevel);
-            Serial.print(", NewLvl:"); Serial.println(newLevel);
-          #endif
-        } else {
-          // Se parar de pedalar, congela o integral para não explodir
-          // e opcionalmente reduz a resistência para facilitar o reinício.
-          // g_stepper.requestTargetLevel(g_resLevel - 5); // Exemplo de aliviar
-        }
-      }
+      updateAndNotifyPower(nowMs, motion);
+      updateOled(nowMs, motion);
+      serviceBleNotifications(nowMs, motion);
+      serviceErgController(nowMs, motion);
 
       delay(1);
     }

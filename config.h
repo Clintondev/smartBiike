@@ -99,7 +99,7 @@ namespace cfg {
   static constexpr uint16_t    MTU_SIZE      = 185;
   static constexpr bool        ENABLE_FTMS   = true;
   static constexpr bool        ENABLE_CPS_SERVICE = true;
-  static constexpr bool        ADVERTISE_CPS = false; // CPS in GATT only by default
+  static constexpr bool        ADVERTISE_CPS = false; // segue referência: CPS só no GATT, não anunciado
   static constexpr bool        ADVERTISE_FTMS = true;
 
   // --------------------------------------------------
