@@ -31,7 +31,7 @@ namespace cfg {
   static constexpr uint32_t CRANK_DEBOUNCE_US    = 4000;
   static constexpr uint32_t WHEEL_MIN_GAP_MS     = 10;
   static constexpr uint32_t CRANK_MIN_GAP_MS     = 80;
-  static constexpr uint32_t STOP_TIMEOUT_MS      = 12000;
+  static constexpr uint32_t STOP_TIMEOUT_MS      = 3000;
   static constexpr float    WHEEL_CIRC_M         = 2.10f; // used for speed (km/h)
 
   // --------------------------------------------------
@@ -109,6 +109,7 @@ namespace cfg {
   static constexpr float    ERG_KI           = 0.02f;
   static constexpr int      ERG_INTEGRAL_MIN = -400;
   static constexpr int      ERG_INTEGRAL_MAX = 400;
+  static constexpr int      ERG_MAX_DELTA_LEVEL = 4; // max +/- levels per ERG update to avoid swings
 
   // --------------------------------------------------
   // Potentiometer control (disabled)
@@ -126,7 +127,7 @@ namespace cfg {
   // --------------------------------------------------
   static constexpr uint8_t  OLED_SDA      = 21;
   static constexpr uint8_t  OLED_SCL      = 22;
-  static constexpr uint8_t  OLED_RST      = 16;
+  static constexpr int      OLED_RST      = -1; // -1 = sem reset por GPIO (evita conflito com CRANK_PIN)
   static constexpr uint8_t  OLED_ADDR     = 0x3C;
   static constexpr uint32_t I2C_CLOCK_HZ  = 400000;
   static constexpr uint16_t I2C_TIMEOUT_MS = 50;

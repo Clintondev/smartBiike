@@ -1,4 +1,5 @@
     struct KnobDebouncer;
+    struct TxSnapshot;
 
     #include <Arduino.h>
     #include <string>
@@ -52,26 +53,34 @@
     // FTMS Service UUIDs
     static BLEUUID FTMS_SERVICE_UUID((uint16_t)0x1826);
     static BLEUUID FTMS_FEATURE_UUID((uint16_t)0x2ACC);
-    static BLEUUID INDOOR_BIKE_DATA_UUID((uint16_t)0x2AD2);
-    static BLEUUID FTMS_CTRL_PT_UUID((uint16_t)0x2AD9);
-    static BLEUUID SUPPORTED_RESISTANCE_RANGE_UUID((uint16_t)0x2AD6);
-    static BLEUUID SUPPORTED_POWER_RANGE_UUID((uint16_t)0x2AD8);
+static BLEUUID INDOOR_BIKE_DATA_UUID((uint16_t)0x2AD2);
+static BLEUUID FTMS_CTRL_PT_UUID((uint16_t)0x2AD9);
+static BLEUUID FITNESS_MACHINE_STATUS_UUID((uint16_t)0x2ADA);
+static BLEUUID INCLINATION_RANGE_UUID((uint16_t)0x2AD5);
+static BLEUUID SUPPORTED_RESISTANCE_RANGE_UUID((uint16_t)0x2AD6);
+static BLEUUID SUPPORTED_POWER_RANGE_UUID((uint16_t)0x2AD8);
 
-    // Custom Resistance
-    static BLEUUID RES_SERVICE_UUID("12345678-1234-1234-1234-1234567890ab");
-    static BLEUUID RES_LEVEL_UUID ("12345678-1234-1234-1234-1234567890ac"); // notify current level
-    static BLEUUID RES_TGT_UUID   ("12345678-1234-1234-1234-1234567890ad"); // write target level (0..100)
+// Custom Resistance
+static BLEUUID RES_SERVICE_UUID("12345678-1234-1234-1234-1234567890ab");
+static BLEUUID RES_LEVEL_UUID ("12345678-1234-1234-1234-1234567890ac"); // notify current level
+static BLEUUID RES_TGT_UUID   ("12345678-1234-1234-1234-1234567890ad"); // write target level (0..100)
 
-    // CCCD gates (só notifica se o client habilitou)
-    static volatile bool g_cccdFtms2AD2 = false;
-    static volatile bool g_cccdCps2A63  = false;
+// SmartSpin2k custom (inclinação/multiplicador)
+static BLEUUID SS2K_SERVICE_UUID("77776277-7877-7774-4466-896665500000");
+static BLEUUID SS2K_CHAR_UUID   ("77776277-7877-7774-4466-896665500001");
+
+// CCCD gates (só notifica se o client habilitou)
+static volatile bool g_cccdFtms2AD2 = false;
+static volatile bool g_cccdFtms2ADA = false;
+static volatile bool g_cccdCps2A63  = false;
+static volatile bool g_cccdSs2k     = false;
 
     // ======================================================
     // OLED
     // ======================================================
     #define SCREEN_WIDTH 128
     #define SCREEN_HEIGHT 64
-    Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+    Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, cfg::OLED_RST);
     static bool g_oledOk = false;
 
     // ======================================================
@@ -116,10 +125,22 @@
       Serial.println();
     }
 
-    static inline void logPrefix(const char* tag) {
-      Serial.print("["); Serial.print(millis()); Serial.print("] ");
-      Serial.print(tag); Serial.print(" ");
-    }
+static inline void logPrefix(const char* tag) {
+  Serial.print("["); Serial.print(millis()); Serial.print("] ");
+  Serial.print(tag); Serial.print(" ");
+}
+
+// Snapshot unificado para CPS/FTMS
+struct TxSnapshot {
+  float wheelRpm = 0.0f;
+  float crankRpm = 0.0f;
+  float kmh = 0.0f;
+  uint16_t speed_0p01 = 0;
+  uint16_t cadence_0p5 = 0;
+  int16_t resistance_x10 = 0;
+  uint8_t resistanceLevel = 0;
+  int16_t powerW = 0;
+};
 
     static void dumpHexBuf2(const uint8_t* data, size_t len) {
       Serial.print("len="); Serial.print(len); Serial.print(" :");
@@ -130,6 +151,40 @@
       }
       Serial.println();
     }
+
+    // Map de grade (% subida) para nÃ­vel 0..100 usado em simulaÃ§Ã£o/inclinaÃ§Ã£o
+static inline uint8_t levelFromGrade(float gradePercent) {
+  int level = 0;
+  if (gradePercent <= -5.0f) {
+    level = 0;
+  } else if (gradePercent >= 15.0f) {
+        level = 100;
+      } else {
+        level = (int)lroundf((gradePercent + 5.0f) * (100.0f / 20.0f));
+  }
+  return (uint8_t)clampi(level, 0, 100);
+}
+
+// Converte inclinação alvo e multiplicador em ticks relativos.
+static void applyInclineTargetToStepper() {
+  const float inclinePct = (float)g_targetIncline_x10 / 10.0f;
+  const float mult = (float)g_inclineMultiplier_x10 / 10.0f;
+  float steps = inclinePct * mult;
+  // 0% = meio do range; +inclinação => mais pesado (menos ticks)
+  int32_t rel = (int32_t)lroundf(((float)g_knobTicksMax / 2.0f) - steps);
+  rel = clampi((int)rel, 0, (int)g_knobTicksMax);
+  if (g_calibrated) {
+    g_stepper.requestTargetTicks(rel);
+  }
+}
+
+static void setTargetIncline(int16_t incline_x10) {
+  // Limita à faixa típica -20.0% .. 20.0%
+  if (incline_x10 < -200) incline_x10 = -200;
+  if (incline_x10 >  200) incline_x10 =  200;
+  g_targetIncline_x10 = incline_x10;
+  applyInclineTargetToStepper();
+}
 
     class CccdLoggerCallbacks : public BLEDescriptorCallbacks {
     public:
@@ -146,8 +201,12 @@
         // Gate de CCCD (01 00 = notify/indicate ON)
         if (strcmp(label, "2AD2 IndoorBikeData") == 0) {
           g_cccdFtms2AD2 = (d->getLength() >= 2 && d->getValue()[0] == 0x01 && d->getValue()[1] == 0x00);
+        } else if (strcmp(label, "2ADA Status") == 0) {
+          g_cccdFtms2ADA = (d->getLength() >= 2 && d->getValue()[0] == 0x01 && d->getValue()[1] == 0x00);
         } else if (strcmp(label, "2A63 CPS Meas") == 0) {
           g_cccdCps2A63 = (d->getLength() >= 2 && d->getValue()[0] == 0x01 && d->getValue()[1] == 0x00);
+        } else if (strcmp(label, "SS2K Custom") == 0) {
+          g_cccdSs2k = (d->getLength() >= 2 && d->getValue()[0] == 0x01 && d->getValue()[1] == 0x00);
         }
       }
     };
@@ -175,17 +234,32 @@
     volatile uint16_t g_crankEventTime       = 0;
 
     // ======================================================
-    // ESTADO: FTMS / ERG
-    // ======================================================
-    static BLECharacteristic* g_ftmsFeature = nullptr;
-    static BLECharacteristic* g_indoorBikeData = nullptr;
-    static BLECharacteristic* g_ftmsCtrlPt = nullptr;
-    static volatile bool g_ftmsControlGranted = false;
-    static bool g_ergEnabled = false;
-    static int  g_ergTargetWatts = 0;
-    static float g_ergIntegral = 0; // Usar float para o integral
-    static uint32_t g_lastFtmsNotifyMs = 0;
-    static uint32_t g_lastErgUpdateMs = 0;
+// ESTADO: FTMS / ERG
+// ======================================================
+static BLECharacteristic* g_ftmsFeature = nullptr;
+static BLECharacteristic* g_indoorBikeData = nullptr;
+static BLECharacteristic* g_ftmsStatus = nullptr;
+static BLECharacteristic* g_ftmsCtrlPt = nullptr;
+static BLECharacteristic* g_ftmsInclRange = nullptr;
+static BLECharacteristic* g_ss2kChar = nullptr;
+static volatile bool g_ftmsControlGranted = false;
+static bool g_ftmsRideStarted = false;
+static bool g_ftmsSimPrimed = false;
+enum class FtmsMode : uint8_t {
+  None = 0x00,
+  TargetResistance = 0x04,
+  TargetPower = 0x05,
+  TargetInclination = 0x03,
+  IndoorBikeSimulation = 0x11
+};
+static FtmsMode g_ftmsMode = FtmsMode::None;
+static bool g_ergEnabled = false;
+static int  g_ergTargetWatts = 0;
+static float g_ergIntegral = 0; // Usar float para o integral
+static uint32_t g_lastFtmsNotifyMs = 0;
+static uint32_t g_lastErgUpdateMs = 0;
+static int16_t g_targetIncline_x10 = 0;      // décimos de %
+static int16_t g_inclineMultiplier_x10 = 30; // 3.0 padrão
 
     // ======================================================
     // ESTADO: KNOB
@@ -428,8 +502,14 @@ static bool g_potControlActive = false;
       void requestTargetLevel(uint8_t level0_100) {
         if (!enabled) return;
         int32_t targetAbs = levelToAbsTicks(level0_100);
-        int32_t rel = targetAbs - g_knobCalMin;
-        requestTargetTicks(rel);
+        int32_t relTarget = targetAbs - g_knobCalMin;
+        int32_t relCurrent = posTicks - g_knobCalMin;
+        // Se o comando pedir mudanÇõÇœa mas arredondar para o mesmo tick, force 1 tick na direÇõÇœ desejada
+        if ((level0_100 != g_resLevel) && (relTarget == relCurrent)) {
+          relTarget += (level0_100 > g_resLevel) ? -1 : 1;
+        }
+        relTarget = clampi((int)relTarget, 0, (int)g_knobTicksMax);
+        requestTargetTicks(relTarget);
       }
 
       void update() {
@@ -899,12 +979,16 @@ static bool g_potControlActive = false;
         g_connected = false;
         g_ftmsControlGranted = false; // Desconceder controle
         g_ergEnabled = false;         // Desabilitar ERG
-    #if LOG_BLE_CONN
+        g_ftmsMode = FtmsMode::None;
+#if LOG_BLE_CONN
         Serial.println("[BLE] Client Disconnected");
-    #endif
+#endif
         BLEDevice::getAdvertising()->start();
         g_cccdFtms2AD2 = false;
+        g_cccdFtms2ADA = false;
         g_cccdCps2A63  = false;
+        g_ftmsRideStarted = false;
+        g_ftmsSimPrimed = false;
       }
     };
 
@@ -936,6 +1020,38 @@ static bool g_potControlActive = false;
       g_ftmsCtrlPt->indicate();
     }
 
+    static void ftmsNotifyStatus(uint8_t opcode, const uint8_t* payload = nullptr, size_t len = 0) {
+      if (!g_ftmsStatus || !g_connected || !g_cccdFtms2ADA) return;
+      uint8_t buf[10];
+      size_t idx = 0;
+      buf[idx++] = opcode;
+      if (payload != nullptr && len > 0) {
+        const size_t copyLen = (len > sizeof(buf) - 1) ? (sizeof(buf) - 1) : len;
+        memcpy(&buf[idx], payload, copyLen);
+        idx += copyLen;
+      }
+      g_ftmsStatus->setValue(buf, idx);
+      g_ftmsStatus->notify();
+    }
+
+    // Snapshot rapido do estado FTMS para debug de controle
+    static void logFtmsSnapshot(const char* label) {
+      logPrefix("[FTMS]");
+      Serial.print(label);
+      Serial.print(" mode=");
+      Serial.print((uint8_t)g_ftmsMode, HEX);
+      Serial.print(" ctrl=");
+      Serial.print(g_ftmsControlGranted ? 1 : 0);
+      Serial.print(" erg=");
+      Serial.print(g_ergEnabled ? 1 : 0);
+      Serial.print(" lvl=");
+      Serial.print((int)g_resLevel);
+      Serial.print(" ticks=");
+      Serial.print((int)g_knobTicks);
+      Serial.print("/");
+      Serial.println((int)g_knobTicksMax);
+    }
+
 class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
     const uint8_t* p = c->getData();
@@ -958,11 +1074,26 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         Serial.print("OpCode=0x"); Serial.print(op, HEX);
         Serial.print(" controlGranted="); Serial.println(g_ftmsControlGranted ? 1 : 0);
 
+        // Alguns clientes (Zwift em free ride, por exemplo) nÐ†o enviam Request Control (0x00)
+        // antes de mandar outros comandos. Sem o grant, todos os opcodes abaixo eram
+        // recusados e o knob sÐ† comeÓßava a responder depois que o app iniciava um workout
+        // e finalmente fazia o Request Control. Para alinhar com o comportamento do
+        // SmartSpin2k, concedemos controle automaticamente no primeiro opcode v‡lido.
+        if (!g_ftmsControlGranted && op != 0x00) {
+          g_ftmsControlGranted = true;
+          logPrefix("[FTMS]");
+          Serial.println("Auto-granting control (implicit RequestControl)");
+        }
+
         switch (op) {
           case 0x00: { // Request Control
             g_ftmsControlGranted = true;
             g_ergEnabled = false;
+            g_ftmsMode = FtmsMode::None;
+            g_ftmsRideStarted = false;
+            g_ftmsSimPrimed = false;
             ftmsSendResponse(op, 0x01);
+            logFtmsSnapshot("ReqCtrl");
             break;
           }
 
@@ -972,12 +1103,38 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             g_ergEnabled = false;
             g_ergTargetWatts = 0;
             g_ergIntegral = 0;
-            g_ftmsControlGranted = false;
+            g_ftmsMode = FtmsMode::None;
+            g_ftmsRideStarted = false;
+            g_ftmsSimPrimed = false;
             g_stepper.requestStop();
             if (g_calibrated) {
               g_stepper.requestTargetLevel(0);
             }
             ftmsSendResponse(op, 0x01);
+            uint8_t statusStop[2] = { 0x02, 0x01 }; // Stopped by user
+            ftmsNotifyStatus(statusStop[0], &statusStop[1], 1);
+            logFtmsSnapshot("Reset");
+            break;
+          }
+
+          case 0x03: { // Set Target Inclination (0.1% units)
+            if (!g_ftmsControlGranted) { ftmsSendResponse(op, 0x05); break; }
+            if (!g_calibrated) { ftmsSendResponse(op, 0x05); break; }
+            if (n < 3) { ftmsSendResponse(op, 0x03); break; }
+
+            g_ergEnabled = false;
+            g_ftmsMode = FtmsMode::TargetInclination;
+            int16_t grade_x10 = (int16_t)(p[1] | (p[2] << 8));
+            setTargetIncline(grade_x10);
+
+            logPrefix("KNOB CMD");
+            Serial.print("src=FTMS op=0x03 grade="); Serial.print((float)grade_x10 / 10.0f, 1);
+            Serial.print(" tgtInc_x10="); Serial.println((int)g_targetIncline_x10);
+
+            ftmsSendResponse(op, 0x01);
+            uint8_t statusIncl[2] = { (uint8_t)(grade_x10 & 0xFF), (uint8_t)((grade_x10 >> 8) & 0xFF) };
+            ftmsNotifyStatus(0x06, statusIncl, sizeof(statusIncl)); // TargetInclineChanged
+            logFtmsSnapshot("SetIncline");
             break;
           }
 
@@ -991,6 +1148,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 
             uint8_t targetLevel = (uint8_t)clampi((int)lroundf((float)raw / 10.0f), 0, 100);
             g_ergEnabled = false;
+            g_ftmsMode = FtmsMode::TargetResistance;
 
             logPrefix("KNOB CMD");
             Serial.print("src=FTMS op=0x04 raw_x10="); Serial.print(raw);
@@ -998,6 +1156,9 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 
             g_stepper.requestTargetLevel(targetLevel);
             ftmsSendResponse(op, 0x01);
+            uint8_t statusRes[2] = { (uint8_t)(raw & 0xFF), (uint8_t)((raw >> 8) & 0xFF) };
+            ftmsNotifyStatus(0x07, statusRes, sizeof(statusRes)); // TargetResistanceLevelChanged
+            logFtmsSnapshot("SetRes");
             break;
           }
 
@@ -1009,10 +1170,17 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             if (!g_calibrated) { ftmsSendResponse(op, 0x05); break; }
 
             g_ergEnabled = true;
+            g_ftmsMode = FtmsMode::TargetPower;
             g_ergTargetWatts = target;
             g_ergIntegral = 0;
 
+            logPrefix("KNOB CMD");
+            Serial.print("src=FTMS op=0x05 ergTarget="); Serial.println(target);
+
             ftmsSendResponse(op, 0x01);
+            uint8_t statusPower[2] = { (uint8_t)(target & 0xFF), (uint8_t)((target >> 8) & 0xFF) };
+            ftmsNotifyStatus(0x08, statusPower, sizeof(statusPower)); // TargetPowerChanged
+            logFtmsSnapshot("SetPower");
             break;
           }
 
@@ -1020,6 +1188,10 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             if (!g_ftmsControlGranted) { ftmsSendResponse(op, 0x05); break; }
             if (!g_calibrated) { ftmsSendResponse(op, 0x05); break; }
             ftmsSendResponse(op, 0x01);
+            g_ftmsRideStarted = true;
+            // 0x04 = Started or Resumed by the User (Fitness Machine Status)
+            ftmsNotifyStatus(0x04);
+            logFtmsSnapshot("Start/Resume");
             break;
           }
 
@@ -1027,8 +1199,15 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             if (!g_ftmsControlGranted) { ftmsSendResponse(op, 0x05); break; }
             if (!g_calibrated) { ftmsSendResponse(op, 0x05); break; }
             g_ergEnabled = false;
+            g_ftmsMode = FtmsMode::None;
+            g_ftmsRideStarted = false;
+            g_ftmsSimPrimed = false;
             g_stepper.requestStop();
             ftmsSendResponse(op, 0x01);
+            // 0x02 = Stopped or Paused by the User, control info 0x01 = Stop
+            uint8_t statusStop[2] = { 0x02, 0x01 };
+            ftmsNotifyStatus(statusStop[0], &statusStop[1], 1);
+            logFtmsSnapshot("Stop/Pause");
             break;
           }
 
@@ -1038,25 +1217,40 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             if (n < 7) { ftmsSendResponse(op, 0x03); break; }
 
             g_ergEnabled = false;
+            g_ftmsMode = FtmsMode::IndoorBikeSimulation;
             int16_t grade_x100 = (int16_t)(p[1] | (p[2] << 8));
             float grade = (float)grade_x100 / 100.0f;
-
-            int level = 0;
-            if (grade <= -5.0f) {
-              level = 0;
-            } else if (grade >= 15.0f) {
-              level = 100;
-            } else {
-              level = (int)lroundf((grade + 5.0f) * (100.0f / 20.0f));
-            }
-            level = clampi(level, 0, 100);
+            int16_t grade_x10 = (int16_t)lroundf(grade * 10.0f);
+            int16_t wind_x100 = (int16_t)(p[3] | (p[4] << 8));
+            int8_t rolling = (int8_t)p[5];
+            int8_t windRes = (int8_t)p[6];
 
             logPrefix("KNOB CMD");
             Serial.print("src=FTMS op=0x11 grade="); Serial.print(grade, 2);
-            Serial.print(" targetLevel="); Serial.println(level);
+            Serial.print(" tgtInc_x10="); Serial.println((int)grade_x10);
+            logPrefix("FTMS SIM");
+            Serial.print("wind_mps_x100="); Serial.print(wind_x100);
+            Serial.print(" rollCoeff="); Serial.print((int)rolling);
+            Serial.print(" windCoeff="); Serial.println((int)windRes);
 
-            g_stepper.requestTargetLevel((uint8_t)level);
-            ftmsSendResponse(op, 0x01);
+            // Alguns apps enviam um pacote placeholder todo zerado no começo; ignore apenas esse caso.
+            const bool allZeroPlaceholder = (grade_x100 == 0 && wind_x100 == 0 && rolling == 0 && windRes == 0);
+            const bool ignorePlaceholder = allZeroPlaceholder && !g_ftmsRideStarted && !g_ftmsSimPrimed;
+            if (ignorePlaceholder) {
+              logPrefix("[FTMS]");
+              Serial.println("Sim params all zero (pre-start) -> ignoring placeholder");
+              ftmsSendResponse(op, 0x01);
+              logFtmsSnapshot("SimAllZeroIgnored");
+            } else {
+              if (!allZeroPlaceholder) {
+                g_ftmsSimPrimed = true;
+              }
+              setTargetIncline(grade_x10);
+              ftmsSendResponse(op, 0x01);
+              uint8_t st[6] = { (uint8_t)(grade_x100 & 0xFF), (uint8_t)((grade_x100 >> 8) & 0xFF), (uint8_t)(wind_x100 & 0xFF), (uint8_t)((wind_x100 >> 8) & 0xFF), (uint8_t)rolling, (uint8_t)windRes };
+              ftmsNotifyStatus(0x12, st, sizeof(st)); // IndoorBikeSimulationParametersChanged
+              logFtmsSnapshot("SimParams");
+            }
             break;
           }
 
@@ -1070,7 +1264,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
       void onWrite(BLECharacteristic* c) override {
         uint8_t* p = c->getData();
         size_t n = c->getLength();
-    #if LOG_RES_RX
+#if LOG_RES_RX
         logPrefix("RES RX");
         dumpHexBuf2(p, n);
     #endif
@@ -1090,13 +1284,75 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
       }
     };
 
+class Ss2kCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    const uint8_t* p = c->getData();
+    size_t n = c->getLength();
+    if (n < 2) return;
+
+    const uint8_t op = p[0];
+    const uint8_t var = p[1];
+    auto respond = [&](bool ok, int16_t value = 0) {
+      uint8_t resp[4];
+      resp[0] = ok ? 0x80 : 0xFF;
+      resp[1] = var;
+      resp[2] = (uint8_t)(value & 0xFF);
+      resp[3] = (uint8_t)((value >> 8) & 0xFF);
+      c->setValue(resp, sizeof(resp));
+      if (g_connected && g_cccdSs2k) {
+        c->notify();
+      }
+    };
+
+    if (op == 0x01) { // read
+      switch (var) {
+        case 0x02: // incline
+          respond(true, g_targetIncline_x10);
+          return;
+        case 0x0B: // incline multiplier
+          respond(true, g_inclineMultiplier_x10);
+          return;
+        default:
+          respond(false);
+          return;
+      }
+    }
+
+    if (op != 0x02) { // only read/write supported
+      respond(false);
+      return;
+    }
+    if (n < 4) { respond(false); return; }
+
+    int16_t val = (int16_t)(p[2] | (p[3] << 8));
+    switch (var) {
+      case 0x02: { // incline
+        setTargetIncline(val);
+        respond(true, g_targetIncline_x10);
+        break;
+      }
+      case 0x0B: { // multiplier (0.0 .. 10.0)
+        if (val < 0) val = 0;
+        if (val > 100) val = 100;
+        g_inclineMultiplier_x10 = val;
+        respond(true, g_inclineMultiplier_x10);
+        break;
+      }
+      default:
+        respond(false);
+        break;
+    }
+  }
+
+};
+
     static void setupBle() {
       const char* deviceName = cfg::DEVICE_NAME;
       BLEDevice::init(deviceName);
-    #if LOG_BLE_CONN
-      Serial.print("[BLE] setMTU="); Serial.println(cfg::MTU_SIZE);
-    #endif
-      BLEDevice::setMTU(cfg::MTU_SIZE);
+#if LOG_BLE_CONN
+  Serial.print("[BLE] setMTU="); Serial.println(cfg::MTU_SIZE);
+#endif
+      BLEDevice::setMTU(std::max<uint16_t>(cfg::MTU_SIZE, 515));
 
       BLEServer *server = BLEDevice::createServer();
       server->setCallbacks(new ServerCallbacks());
@@ -1110,8 +1366,8 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 
         // 0x2ACC - Feature (8 bytes)
         g_ftmsFeature = ftms->createCharacteristic(FTMS_FEATURE_UUID, BLECharacteristic::PROPERTY_READ);
-        uint32_t machineFeatures = 0x00000200 | 0x00000002 | 0x00000020 | 0x00000100 | 0x00000080; // Speed|Cadence|Power|Resistance|IndoorBikeSim
-        uint32_t targetFeatures  = 0x00000004 | 0x00000008; // Target Resistance|Power
+        uint32_t machineFeatures = 0x00000200 | 0x00000002 | 0x00000020 | 0x00000100 | 0x00000080 | 0x00000040; // Speed|Cadence|Power|Resistance|IndoorBikeSim|Incline
+        uint32_t targetFeatures  = 0x00000002 | 0x00000004 | 0x00000008 | 0x00000010; // Target Inclination|Resistance|Power|IndoorBikeSimulationParams
         uint8_t feat[8];
         memcpy(&feat[0], &machineFeatures, 4);
         memcpy(&feat[4], &targetFeatures,  4);
@@ -1122,6 +1378,12 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         auto* d1 = new BLE2902();
         d1->setCallbacks(new CccdLoggerCallbacks("2AD2 IndoorBikeData"));
         g_indoorBikeData->addDescriptor(d1);
+
+        // 0x2ADA - Fitness Machine Status (Notify)
+        g_ftmsStatus = ftms->createCharacteristic(FITNESS_MACHINE_STATUS_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+        auto* dStatus = new BLE2902();
+        dStatus->setCallbacks(new CccdLoggerCallbacks("2ADA Status"));
+        g_ftmsStatus->addDescriptor(dStatus);
 
         // 0x2AD9 - Control Point (Write, Indicate)
         g_ftmsCtrlPt = ftms->createCharacteristic(FTMS_CTRL_PT_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_INDICATE);
@@ -1151,6 +1413,17 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         memcpy(&pwrRangeVal[2], &maxPwr, 2);
         memcpy(&pwrRangeVal[4], &stepPwr, 2);
         pwrRange->setValue(pwrRangeVal, sizeof(pwrRangeVal));
+
+        // 0x2AD5 - Supported Inclination Range (Read)
+        g_ftmsInclRange = ftms->createCharacteristic(INCLINATION_RANGE_UUID, BLECharacteristic::PROPERTY_READ);
+        int16_t incMin = -200; // -20.0% (0.1% units)
+        int16_t incMax =  200; // +20.0%
+        uint16_t incStep = 1; // 0.1% (0.1 units)
+        uint8_t incRangeVal[6];
+        memcpy(&incRangeVal[0], &incMin, 2);
+        memcpy(&incRangeVal[2], &incMax, 2);
+        memcpy(&incRangeVal[4], &incStep, 2);
+        g_ftmsInclRange->setValue(incRangeVal, sizeof(incRangeVal));
 
         ftms->start();
 
@@ -1210,6 +1483,15 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         }
       }
 
+      // --- Serviço custom SmartSpin2k (inclinação/multiplicador) ---
+      BLEService* ss2k = server->createService(SS2K_SERVICE_UUID);
+      g_ss2kChar = ss2k->createCharacteristic(SS2K_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+      auto* dSs = new BLE2902();
+      dSs->setCallbacks(new CccdLoggerCallbacks("SS2K Custom"));
+      g_ss2kChar->addDescriptor(dSs);
+      g_ss2kChar->setCallbacks(new Ss2kCallbacks());
+      ss2k->start();
+
       // --- Advertising Setup (FIXED) ---
       BLEAdvertising *adv = BLEDevice::getAdvertising();
       adv->stop();
@@ -1223,12 +1505,16 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
       BLEAdvertisementData srData;
       // Not setting name here since it's in the main packet
 
-      if (cfg::ENABLE_FTMS) {
+      if (cfg::ENABLE_FTMS && cfg::ADVERTISE_FTMS) {
         advData.setCompleteServices(FTMS_SERVICE_UUID);
         srData.setCompleteServices(FTMS_SERVICE_UUID); // Also add to scan response for robustness
+        adv->addServiceUUID(FTMS_SERVICE_UUID);
+        srData.setPartialServices(SS2K_SERVICE_UUID);
+        adv->addServiceUUID(SS2K_SERVICE_UUID);
         if (cfg::ADVERTISE_CPS && cfg::ENABLE_CPS_SERVICE) {
           advData.setPartialServices(CPS_SERVICE_UUID);
           srData.setPartialServices(CPS_SERVICE_UUID);
+          adv->addServiceUUID(CPS_SERVICE_UUID);
         }
         #if LOG_BLE_CONN
         Serial.println("[BLE] Advertising FTMS (0x1826)");
@@ -1239,6 +1525,8 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
       } else {
         advData.setCompleteServices(CSC_SERVICE_UUID);
         srData.setCompleteServices(CSC_SERVICE_UUID);
+        srData.setPartialServices(SS2K_SERVICE_UUID);
+        adv->addServiceUUID(SS2K_SERVICE_UUID);
         #if LOG_BLE_CONN
         Serial.println("[BLE] Advertising CSC (0x1816)");
         #endif
@@ -1246,6 +1534,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 
       adv->setAdvertisementData(advData);
       adv->setScanResponseData(srData);
+      adv->setScanResponse(true);
       
       adv->setMinPreferred(0x06);
       adv->setMaxPreferred(0x12);
@@ -1302,27 +1591,51 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
     #endif
     }
 
-    static void sendCyclingPower(int16_t watts) {
-      if (!g_cpsMeasurement) return;
-      if (!g_connected || !g_cccdCps2A63) return;
+static TxSnapshot buildTxSnapshot(float wheelRpm, float crankRpm, int16_t powerW, uint8_t resistanceLevel0_100) {
+  TxSnapshot snap;
+  snap.wheelRpm = wheelRpm;
+  // Cadência efetiva: usa crank se disponível, senão calcula a partir da roda/razão.
+  float cadRpm = crankRpm;
+  if (cadRpm <= 0.0f && wheelRpm > 0.0f) {
+    cadRpm = wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
+  }
+  snap.crankRpm = cadRpm;
 
-      uint8_t data[4];
-      uint16_t flags = 0x0000;
+  float wheelRpmForSpeed = (wheelRpm > 1.0f) ? wheelRpm : (crankRpm * g_gearRatio_filt);
+  if (wheelRpmForSpeed < 1.0f) wheelRpmForSpeed = 0.0f;
+  snap.kmh = wheelRpmForSpeed * cfg::WHEEL_CIRC_M * 60.0f / 1000.0f;
+  if (snap.kmh < 0.0f) snap.kmh = 0.0f;
+  if (snap.kmh > 655.35f) snap.kmh = 655.35f;
+  snap.speed_0p01 = (uint16_t)lroundf(snap.kmh * 100.0f);
 
-      data[0] = (uint8_t)(flags & 0xFF);
-      data[1] = (uint8_t)((flags >> 8) & 0xFF);
-      data[2] = (uint8_t)(watts & 0xFF);
-      data[3] = (uint8_t)((watts >> 8) & 0xFF);
+  snap.cadence_0p5 = (uint16_t)lroundf(cadRpm * 2.0f);
+  snap.resistanceLevel = resistanceLevel0_100;
+  snap.resistance_x10 = (int16_t)lroundf((resistanceLevel0_100 / 100.0f) * 200.0f);
+  snap.powerW = powerW;
+  return snap;
+}
 
-      g_cpsMeasurement->setValue(data, sizeof(data));
-      g_cpsMeasurement->notify();
+static void sendCyclingPower(const TxSnapshot& snap) {
+  if (!g_cpsMeasurement) return;
+  if (!g_connected || !g_cccdCps2A63) return;
+
+  uint8_t data[4];
+  uint16_t flags = 0x0000;
+
+  data[0] = (uint8_t)(flags & 0xFF);
+  data[1] = (uint8_t)((flags >> 8) & 0xFF);
+  data[2] = (uint8_t)(snap.powerW & 0xFF);
+  data[3] = (uint8_t)((snap.powerW >> 8) & 0xFF);
+
+  g_cpsMeasurement->setValue(data, sizeof(data));
+  g_cpsMeasurement->notify();
 
 #if LOG_TX_CPS
   static uint32_t last = 0;
   if (millis() - last > LOG_THROTTLE_MS) {
     last = millis();
     logPrefix("[COMM TX CPS]");
-    Serial.print("watts="); Serial.println(watts);
+    Serial.print("watts="); Serial.println(snap.powerW);
   }
 #endif
 }
@@ -1336,39 +1649,26 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         buf[offset++] = value & 0xFF;
         buf[offset++] = (value >> 8) & 0xFF;
     }
+    static void write_u8(uint8_t* buf, int& offset, uint8_t value) {
+        buf[offset++] = value;
+    }
 
     // Envia notificação FTMS Indoor Bike Data (0x2AD2)
-    static void sendIndoorBikeData(float wheelRpm, float crankRpm, int16_t powerW, uint8_t resistanceLevel0_100) {
+    static void sendIndoorBikeData(const TxSnapshot& snap) {
       if (!g_indoorBikeData) return;
       if (!g_connected || !g_cccdFtms2AD2) return;
-      if (!g_calibrated) {
-        powerW = 0;
-        resistanceLevel0_100 = 0;
-      }
+      int16_t powerW = g_calibrated ? snap.powerW : 0;
+      uint8_t resLevel = g_calibrated ? snap.resistanceLevel : 0;
 
       // Flags FTMS 2AD2: Cadence + Resistance + Power (Speed vem logo após flags e é tratado como "base")
       const uint16_t flags = (1u << 2) | (1u << 5) | (1u << 6);
 
-      // Speed em 0.01 km/h (uint16)
-      float wheelRpmForSpeed = (wheelRpm > 1.0f) ? wheelRpm : (crankRpm * g_gearRatio_filt);
-      if (wheelRpmForSpeed < 1.0f) wheelRpmForSpeed = 0.0f;
-      float kmh = wheelRpmForSpeed * cfg::WHEEL_CIRC_M * 60.0f / 1000.0f;
-      if (kmh < 0.0f) kmh = 0.0f;
-      if (kmh > 655.35f) kmh = 655.35f;
-      uint16_t speed_0p01 = (uint16_t)lroundf(kmh * 100.0f);
-
-      // Cadence em 0.5 rpm (uint16)
-      uint16_t cad_0p5 = (uint16_t)lroundf(crankRpm * 2.0f);
-
-      // Resistance em 0.1 (sint16): 0..100 -> 0..200 (0.0..20.0)
-      int16_t res_x10 = (int16_t)lroundf((resistanceLevel0_100 / 100.0f) * 200.0f);
-
-      uint8_t data[10];
+      uint8_t data[9];
       int o = 0;
       write_u16_le(data, o, flags);
-      write_u16_le(data, o, speed_0p01);
-      write_u16_le(data, o, cad_0p5);
-      write_s16_le(data, o, res_x10);
+      write_u16_le(data, o, snap.speed_0p01);
+      write_u16_le(data, o, snap.cadence_0p5);
+      write_u8    (data, o, resLevel);
       write_s16_le(data, o, powerW);
 
       g_indoorBikeData->setValue(data, o);
@@ -1379,9 +1679,9 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
   if (millis() - last > LOG_THROTTLE_MS) {
     last = millis();
     logPrefix("[COMM TX FTMS]");
-    Serial.print("spd_kmh="); Serial.print((float)speed_0p01 / 100.0f, 1);
-    Serial.print(" cad="); Serial.print(crankRpm, 1);
-    Serial.print(" res="); Serial.print((int)resistanceLevel0_100);
+    Serial.print("spd_kmh="); Serial.print((float)snap.speed_0p01 / 100.0f, 1);
+    Serial.print(" cad="); Serial.print(snap.crankRpm, 1);
+    Serial.print(" res="); Serial.print((int)resLevel);
     Serial.print(" pwr="); Serial.println((int)powerW);
   }
 #endif
@@ -1390,7 +1690,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
     // ======================================================
     // POWER: cálculo robusto (anti-spike crank)
     // ======================================================
-    static void updateAndNotifyPower(uint32_t nowMs, float wheelRpm, float crankRpm) {
+    static void updateAndNotifyPower(uint32_t nowMs, float wheelRpm, float crankRpm, bool wheelMoving, bool crankMoving) {
       if (nowMs - g_lastPowerNotifyMs < cfg::POWER_NOTIFY_MS) return;
       g_lastPowerNotifyMs = nowMs;
 
@@ -1398,35 +1698,42 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         g_powerW_raw  = 0.0f;
         g_powerW_filt = 0.0f;
         g_powerW_toSend = 0;
-        if (cfg::ENABLE_CPS_SERVICE && g_connected && g_cpsMeasurement) {
-          sendCyclingPower(0);
-        }
         return;
       }
 
-      float ratioNow = 0.0f;
-      if (wheelRpm >= cfg::POWER_MIN_RPM_FOR_RATIO && crankRpm >= cfg::POWER_MIN_RPM_FOR_RATIO) {
-        ratioNow = wheelRpm / crankRpm;
+      const bool crankValid = crankMoving && (crankRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
+      const bool wheelValid = wheelMoving && (wheelRpm >= cfg::POWER_MIN_RPM_FOR_POWER);
+
+      // Atualiza razão engrenagem somente quando ambos os sensores estão ativos e plausíveis.
+      if (wheelValid && crankValid &&
+          wheelRpm >= cfg::POWER_MIN_RPM_FOR_RATIO && crankRpm >= cfg::POWER_MIN_RPM_FOR_RATIO) {
+        const float ratioNow = wheelRpm / crankRpm;
         if (ratioNow >= cfg::RATIO_PLAUSIBLE_MIN && ratioNow <= cfg::RATIO_PLAUSIBLE_MAX) {
           g_gearRatio_filt = g_gearRatio_filt + cfg::GEAR_ALPHA * (ratioNow - g_gearRatio_filt);
         }
       }
 
-      bool crankOkForPower = false;
-      if (wheelRpm >= cfg::POWER_MIN_RPM_FOR_RATIO && crankRpm >= cfg::POWER_MIN_RPM_FOR_RATIO) {
-        crankOkForPower = (ratioNow >= cfg::RATIO_PLAUSIBLE_MIN && ratioNow <= cfg::RATIO_PLAUSIBLE_MAX);
-      }
-
+      enum class RpmSource : uint8_t { Zero, Crank, Wheel };
+      RpmSource rpmSrc = RpmSource::Zero;
       float rpmUsed = 0.0f;
-      if (crankRpm >= cfg::POWER_MIN_RPM_FOR_POWER && (wheelRpm < cfg::POWER_MIN_RPM_FOR_RATIO || crankOkForPower)) {
+
+      if (crankValid) {
         rpmUsed = crankRpm;
-      } else if (wheelRpm >= cfg::POWER_MIN_RPM_FOR_POWER) {
+        rpmSrc = RpmSource::Crank;
+      } else if (wheelValid) {
         rpmUsed = wheelRpm / fmaxf(g_gearRatio_filt, 1e-3f);
-        if (crankRpm >= cfg::POWER_MIN_RPM_FOR_POWER && !crankOkForPower) {
-          g_dbgCrankRejected++;
-        }
+        rpmSrc = RpmSource::Wheel;
+        // Estatística antiga mantida para debug: usamos roda em vez de pedivela.
+        g_dbgCrankRejected++;
       } else {
         rpmUsed = 0.0f;
+        rpmSrc = RpmSource::Zero;
+      }
+
+      // Se o pedivela é válido, não aceite rpmUsed muito baixo.
+      if (crankValid && rpmUsed < cfg::POWER_MIN_RPM_FOR_POWER) {
+        rpmUsed = crankRpm;
+        rpmSrc = RpmSource::Crank;
       }
 
       // ====== ZERAR IMEDIATO QUANDO PARAR ======
@@ -1434,10 +1741,6 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         g_powerW_raw  = 0.0f;
         g_powerW_filt = 0.0f;
         g_powerW_toSend = 0;
-
-        if (cfg::ENABLE_CPS_SERVICE && g_connected && g_cpsMeasurement) {
-          sendCyclingPower(0);
-        }
         // Não precisa de `return` aqui, pois os cálculos abaixo já resultarão em zero.
         // Apenas garantimos que o estado do filtro seja limpo.
       }
@@ -1458,10 +1761,6 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
       wSend = clampi(wSend, cfg::POWER_WATTS_MIN, cfg::POWER_WATTS_MAX);
       g_powerW_toSend = (int16_t)wSend;
 
-      if (cfg::ENABLE_CPS_SERVICE && g_connected && g_cpsMeasurement) {
-        sendCyclingPower(g_powerW_toSend);
-      }
-
     #if DEBUG_SERIAL
       // Snapshot de estado reduzido (throttled) para evitar spam; foco na comunicação BLE.
       static uint32_t lastDbg = 0;
@@ -1474,6 +1773,8 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
         Serial.print(" wheelRpm="); Serial.print(wheelRpm, 1);
         Serial.print(" crankRpm="); Serial.print(crankRpm, 1);
         Serial.print(" rpmUsed="); Serial.print(rpmUsed, 1);
+        Serial.print(" src=");
+        Serial.print(rpmSrc == RpmSource::Crank ? "CRANK" : (rpmSrc == RpmSource::Wheel ? "WHEEL" : "ZERO"));
         Serial.print(" K="); Serial.print(g_powerK_crank, 6);
         Serial.print(" W="); Serial.println((int)g_powerW_toSend);
       }
@@ -1621,6 +1922,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
             if (cmd == 'L' || cmd == 'l') {
               val = clampi(val, 0, 100);
               g_stepper.requestTargetLevel((uint8_t)val);
+              g_ftmsMode = FtmsMode::TargetResistance;
               Serial.print("[SER] Target level "); Serial.println(val);
             } else if (cmd == 'T' || cmd == 't') {
               if (!g_calibrated) {
@@ -1631,6 +1933,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
                 g_ergIntegral = 0;
                 g_ergEnabled = (val > 0);
                 g_ftmsControlGranted = true; // permite loop ERG pelo serial
+                g_ftmsMode = FtmsMode::TargetPower;
                 Serial.print("[SER] ERG target "); Serial.print(val); Serial.println(" W");
               }
             } else {
@@ -1710,9 +2013,11 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
   }
   g_calibrated = (g_calVersion == CAL_VERSION) && (g_knobTicksMax > 0);
   g_lastLevelStored = g_prefs.getUChar("lastLevel", 0);
-  // Use always the current compiled K and persist it to evitar valores antigos fracos.
-  g_powerK_crank = cfg::POWER_K_BASE;
-  g_prefs.putFloat("powerKBase", g_powerK_crank);
+  g_powerK_crank = g_prefs.getFloat("powerKBase", cfg::POWER_K_BASE);
+  // Persist only if missing to avoid clobbering calibrated/tuned values
+  if (!g_prefs.isKey("powerKBase")) {
+      g_prefs.putFloat("powerKBase", g_powerK_crank);
+  }
   if (!g_calibrated) {
       Serial.println("[CAL] Calibracao pendente - execute long-press para iniciar.");
   }
@@ -1822,7 +2127,7 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
 #endif
 
   // 4) Potência
-  updateAndNotifyPower(nowMs, wheelRpm, crankRpm);
+  updateAndNotifyPower(nowMs, wheelRpm, crankRpm, wheelMoving, crankMoving);
 
       // 5) OLED
       updateOled(nowMs, wheelRpm, crankRpm);
@@ -1852,16 +2157,24 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
           );
         }
 
-        // 7) FTMS notify (se habilitado) - só se CCCD 2AD2 estiver ON
-        if (cfg::ENABLE_FTMS && g_connected && g_cccdFtms2AD2 && nowMs - g_lastFtmsNotifyMs >= cfg::SEND_INTERVAL_MS) {
-          g_lastFtmsNotifyMs = nowMs;
-          // FIX B & C: Notificar sempre o payload completo do Indoor Bike Data, incluindo Speed.
-          sendIndoorBikeData(wheelRpm, crankRpm, g_powerW_toSend, g_resLevel);
+        // 7) Notificações CPS/FTMS a partir do mesmo snapshot
+        if (g_connected) {
+          TxSnapshot snap = buildTxSnapshot(wheelRpm, crankRpm, g_powerW_toSend, g_resLevel);
+
+          if (cfg::ENABLE_CPS_SERVICE && g_cpsMeasurement) {
+            sendCyclingPower(snap);
+          }
+
+          if (cfg::ENABLE_FTMS && g_cccdFtms2AD2 && nowMs - g_lastFtmsNotifyMs >= cfg::SEND_INTERVAL_MS) {
+            g_lastFtmsNotifyMs = nowMs;
+            // FIX B & C: Notificar sempre o payload completo do Indoor Bike Data, incluindo Speed.
+            sendIndoorBikeData(snap);
+          }
         }
       }
 
       // 8) ERG Mode controller
-      if (cfg::ENABLE_FTMS && g_ergEnabled && g_ftmsControlGranted && nowMs - g_lastErgUpdateMs >= cfg::ERG_UPDATE_MS) {
+      if (cfg::ENABLE_FTMS && g_ergEnabled && g_ftmsControlGranted && g_ftmsMode == FtmsMode::TargetPower && nowMs - g_lastErgUpdateMs >= cfg::ERG_UPDATE_MS) {
         g_lastErgUpdateMs = nowMs;
 
         // Só aplica ERG se estiver pedalando
@@ -1877,11 +2190,11 @@ class FtmsCtrlPointCallbacks : public BLECharacteristicCallbacks {
           float i_term = cfg::ERG_KI * g_ergIntegral;
 
           float deltaLevel = p_term + i_term;
+          int deltaLevelInt = (int)lroundf(deltaLevel);
+          deltaLevelInt = clampi(deltaLevelInt, -cfg::ERG_MAX_DELTA_LEVEL, cfg::ERG_MAX_DELTA_LEVEL);
 
-          // O novo nível é o nível atual + o delta calculado
-          // g_resLevel é 0-100, onde 100 é mais pesado.
-          int newLevel = lroundf((float)g_resLevel + deltaLevel);
-          newLevel = clampi(newLevel, 0, 100);
+          // O novo nível é o nível atual + o delta calculado (clampado para evitar saltos).
+          int newLevel = clampi((int)g_resLevel + deltaLevelInt, 0, 100);
 
           if (!g_stepper.moving) {
             g_stepper.requestTargetLevel((uint8_t)newLevel);
